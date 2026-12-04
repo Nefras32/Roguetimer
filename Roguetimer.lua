@@ -8,9 +8,6 @@
 -- aura itself, so it stays correct in combat and in dungeons where GUIDs, names and
 -- aura data are secret values the addon cannot read.
 
-local MAXTIME = 30
-local BAR_TEX = "Interface\\Buttons\\WHITE8X8"
-
 -- Identify spells by ID where available; custom abilities can be matched by name.
 -- finisher consumes combo points; scaled duration depends on combo points.
 local DEFS = {
@@ -18,7 +15,7 @@ local DEFS = {
   { key = "RUP", tex = "Ability_Rogue_Rupture", spellIDs = { 1943, 8639, 8640, 11273, 11274, 11275 }, color = { 1.00, 0.30, 0.30 }, finisher = true, scaled = true, verify = true },
   { key = "EXP", tex = "Ability_Warrior_Riposte", spellIDs = { 8647, 8649, 8650, 11197, 11198 }, color = { 0.45, 0.55, 0.80 }, finisher = true, scaled = true, verify = true, native = true },
   { key = "GAR", tex = "Ability_Rogue_Garrote", spellIDs = { 703, 8631, 8632, 8633, 11289, 11290, 26839, 26884 }, color = { 0.55, 0.05, 0.05 }, fixed = 18, finisher = true, defaultEnabled = false, verify = true },
-  { key = "VEN", tex = "INV_Sword_31", spellName = "Shank", color = { 0.25, 0.82, 0.30 }, finisher = true, scaled = true, playerTimer = true, defaultEnabled = false },
+  { key = "VEN", tex = "INV_Sword_31", spellName = "Shank", color = { 0.25, 0.82, 0.30 }, finisher = true, scaled = true, playerTimer = true },
 }
 
 local DEFAULTS = {
@@ -26,6 +23,10 @@ local DEFAULTS = {
   height = 18,
   spacing = 4,
   locked = true,
+  backgroundOpacity = 90,
+  fullWidthTimers = {},
+  exposeFiveCPAlert = true,
+  activeTimersOnly = false,
   showInactive = true,
   showIcons = true,
   showSnDEfficiency = true,
@@ -40,6 +41,7 @@ local FB = {
   sndBonus = 0,
   sndTalentPoints = 0,
   hasBloodSplatter = false,
+  hasVenomTalent = false,
   options = {},
   pendingCP = 0,
   pendingTarget = nil,
@@ -54,6 +56,7 @@ local FB = {
 for _, d in ipairs(DEFS) do
   FB.defByKey[d.key] = d
   DEFAULTS.colors[d.key] = { d.color[1], d.color[2], d.color[3] }
+  DEFAULTS.fullWidthTimers[d.key] = false
 end
 
 local function NormalizeBarOrder()
@@ -93,21 +96,45 @@ local function GetBarColor(key)
   return color
 end
 
+local function SetSolidColor(texture, red, green, blue, alpha)
+  if type(texture.SetColorTexture) == "function" then
+    local ok = pcall(texture.SetColorTexture, texture, red, green, blue, alpha)
+    if ok then return end
+  end
+  texture:SetTexture(BAR_TEX)
+  texture:SetVertexColor(red, green, blue, alpha)
+end
+
+local function GetTimerBackgroundAlpha()
+  local opacity = RoguetimerDB and RoguetimerDB.backgroundOpacity
+  if type(opacity) ~= "number" then opacity = DEFAULTS.backgroundOpacity end
+  return math.max(0, math.min(100, opacity)) / 100
+end
+
 local function ApplyBarColor(bar)
   local color = GetBarColor(bar.def.key)
-  bar.ghost:SetVertexColor(color[1], color[2], color[3], 0.35)
-  bar.fill:SetVertexColor(color[1], color[2], color[3], 0.78)
+  if bar.bg then
+    SetSolidColor(bar.bg, 0.035, 0.045, 0.06, 1)
+    bar.bg:SetAlpha(GetTimerBackgroundAlpha())
+  end
+  SetSolidColor(bar.ghost, color[1], color[2], color[3], 0.35)
+  SetSolidColor(bar.fill, color[1], color[2], color[3], 1)
+  bar.fill:SetAlpha(1)
   if bar.ruptureCurrentFill then
-    bar.ruptureCurrentFill:SetVertexColor(color[1], color[2], color[3], 1)
+    SetSolidColor(bar.ruptureCurrentFill, color[1], color[2], color[3], 1)
   end
   for _, layer in ipairs(bar.ruptureLayers or {}) do
-    layer:SetVertexColor(color[1], color[2], color[3], layer.alpha or 0.55)
+    SetSolidColor(layer, color[1], color[2], color[3], layer.alpha or 0.55)
   end
   for _, layer in ipairs(bar.garroteLayers or {}) do
-    layer:SetVertexColor(color[1], color[2], color[3], layer.alpha or 0.55)
+    SetSolidColor(layer, color[1], color[2], color[3], layer.alpha or 0.55)
   end
   local native = bar.native
   if native and native.full then
+    if native.bg then
+      pcall(native.bg.SetVertexColor, native.bg, 0.035, 0.045, 0.06, 1)
+      pcall(native.bg.SetAlpha, native.bg, GetTimerBackgroundAlpha())
+    end
     -- The visible colour lives on our own full-width texture; the engine-driven StatusBar on
     -- top is only a background-coloured mask. pcall: the frame is engine-managed, and an
     -- unchanged colour does not need repeating.
@@ -190,6 +217,11 @@ local function DebugState()
       "Roguetimer: target=%s key=%s timers=%d instance=%s battleground=%s reportedErrors=%d",
       tostring(target), tostring(FB.lastTargetKey), timerCount,
       tostring(instanceType), tostring(FB.inBattleground), errorCount))
+    for _, bar in ipairs(FB.bars) do
+      local isShown = type(bar.IsShown) == "function" and bar:IsShown() or false
+      DEFAULT_CHAT_FRAME:AddMessage(string.format("Roguetimer: %s shown=%s %s",
+        tostring(bar.def.key), tostring(isShown), bar.debugTimerState or "timer[not-updated]"))
+    end
   end
 end
 
@@ -202,6 +234,15 @@ local function Duration(def, cp)
   elseif def.key == "VEN" then return 6
   elseif def.key == "GAR" then return def.fixed + (FB.hasBloodSplatter and 9 or 0)
   else return def.fixed end
+end
+
+local function TimerFillWidth(value, scale, width)
+  if type(value) ~= "number" or type(scale) ~= "number" or type(width) ~= "number"
+    or scale <= 0 or width <= 0 or value <= 0 then
+    return 0
+  end
+  if value > scale then value = scale end
+  return value / scale * width
 end
 
 ------------------------------------------------------------
@@ -429,9 +470,17 @@ local function CommitTimer(def, key, startTime, duration, source, unverified)
 end
 
 local function IsNativeActive(def)
-  return def and def.native and RoguetimerDB.nativeOverlay ~= false
-    and FB.nativeStatus and FB.nativeStatus[def.key]
-    and FB.nativeStatus[def.key].active == true
+  if not (def and def.native and RoguetimerDB.nativeOverlay ~= false
+    and FB.nativeStatus and FB.nativeStatus[def.key]) then
+    return false
+  end
+  local frame = FB.nativeStatus[def.key].frame
+  if not frame then return false end
+  local isVisible = frame.IsVisible or frame.IsShown
+  if type(isVisible) ~= "function" then return false end
+  local ok, shown = pcall(isVisible, frame)
+  if not ok or IsSecretValue(shown) then return false end
+  return shown == true
 end
 
 local ResolvePending
@@ -509,25 +558,6 @@ local function TrackComboPoints()
   if cp > 0 then FB.pendingCP = cp end
 end
 
-local function DebugInitialization()
-  if not FB.debug or not DEFAULT_CHAT_FRAME
-    or type(DEFAULT_CHAT_FRAME.AddMessage) ~= "function" then
-    return
-  end
-  local count = #FB.bars
-  local shown = 0
-  local states = {}
-  for _, bar in ipairs(FB.bars) do
-    local isShown = type(bar.IsShown) == "function" and bar:IsShown() or false
-    if isShown then shown = shown + 1 end
-    table.insert(states, tostring(bar.def.key) .. "=" .. tostring(isShown))
-  end
-  DEFAULT_CHAT_FRAME:AddMessage(string.format(
-    "Roguetimer debug: initialized=true anchorShown=%s barsCreated=%d barsShown=%d sndTalentPoints=%d bloodSplatter=%s {%s}",
-    tostring(FB.anchor and FB.anchor:IsShown() or false),
-    count, shown, FB.sndTalentPoints, tostring(FB.hasBloodSplatter), table.concat(states, ",")))
-end
-
 local function SpellName(spellID)
   if C_Spell and type(C_Spell.GetSpellInfo) == "function" then
     local ok, info = pcall(C_Spell.GetSpellInfo, spellID)
@@ -550,26 +580,38 @@ end
 local function IsBloodSplatterTalent(name)
   if type(name) ~= "string" then return false end
   name = string.lower(name)
-  return name == "blood splatter" or name == "bloot splatter"
+  return name == "blood spatter" or name == "blood splatter"
+    or name == "bloot splatter"
+end
+
+local function IsSliceAndDiceTalent(name)
+  return type(name) == "string"
+    and string.lower(name) == "improved slice and dice"
 end
 
 local function ScanTalents()
   FB.sndBonus = 0
   FB.sndTalentPoints = 0
   FB.hasBloodSplatter = false
+  FB.hasVenomTalent = false
   if type(GetNumTalents) == "function" and type(GetTalentInfo) == "function" then
     for tab = 1, 3 do
       local count = GetNumTalents(tab)
       if type(count) == "number" then
         for i = 1, count do
           local name, icon, _, _, rank = GetTalentInfo(tab, i)
-          if type(icon) == "string"
-            and string.find(string.lower(icon), "ability_rogue_slicedice", 1, true)
+          if (IsSliceAndDiceTalent(name)
+            or (type(icon) == "string"
+              and string.find(string.lower(icon), "ability_rogue_slicedice", 1, true)))
             and type(rank) == "number" then
             FB.sndTalentPoints = rank
           end
           if IsBloodSplatterTalent(name) and type(rank) == "number" and rank > 0 then
             FB.hasBloodSplatter = true
+          end
+          if type(name) == "string" and string.lower(name) == "venom"
+            and type(rank) == "number" and rank > 0 then
+            FB.hasVenomTalent = true
           end
         end
       end
@@ -583,11 +625,33 @@ local function ScanTalents()
     and type(C_Traits.GetNodeInfo) == "function"
     and type(C_Traits.GetEntryInfo) == "function"
     and type(C_Traits.GetDefinitionInfo) == "function" then
-    local talentSpellIDs = { [14179] = true, [14183] = true, [14184] = true }
+    local talentSpellIDs = { [14165] = true, [14166] = true, [14167] = true }
+    local bloodSplatterSpellIDs = { [1329256] = true }
+    local venomSpellIDs = { [1329328] = true }
     local configID = C_ClassTalents.GetActiveConfigID()
     local function IsValidID(value)
       return type(value) == "number" and value >= 1 and value <= 2147483647
         and value == math.floor(value)
+    end
+    local function InspectTalentEntry(entryID, rank)
+      if not IsValidID(entryID) then return end
+      local entryInfo = C_Traits.GetEntryInfo(configID, entryID)
+      local definitionInfo = entryInfo and IsValidID(entryInfo.definitionID)
+        and C_Traits.GetDefinitionInfo(entryInfo.definitionID)
+      local spellID = definitionInfo and definitionInfo.spellID
+      local spellName = IsValidID(spellID) and SpellName(spellID)
+      if definitionInfo and (talentSpellIDs[spellID] or IsSliceAndDiceTalent(spellName)) then
+        FB.sndTalentPoints = math.max(FB.sndTalentPoints, rank)
+      end
+      if definitionInfo and rank > 0
+        and (bloodSplatterSpellIDs[spellID] or IsBloodSplatterTalent(spellName)) then
+        FB.hasBloodSplatter = true
+      end
+      if definitionInfo and rank > 0
+        and (venomSpellIDs[spellID]
+          or (type(spellName) == "string" and string.lower(spellName) == "venom")) then
+        FB.hasVenomTalent = true
+      end
     end
     local configInfo
     if IsValidID(configID) then
@@ -598,23 +662,26 @@ local function ScanTalents()
         for _, nodeID in ipairs(C_Traits.GetTreeNodes(treeID) or {}) do
           if IsValidID(nodeID) then
             local nodeInfo = C_Traits.GetNodeInfo(configID, nodeID)
-            if nodeInfo and IsValidID(nodeInfo.activeEntry)
-              and type(nodeInfo.ranksPurchased) == "number" then
-              local entryInfo = C_Traits.GetEntryInfo(configID, nodeInfo.activeEntry)
-              local definitionInfo = entryInfo and IsValidID(entryInfo.definitionID)
-                and C_Traits.GetDefinitionInfo(entryInfo.definitionID)
-              if definitionInfo and talentSpellIDs[definitionInfo.spellID] then
-                FB.sndTalentPoints = nodeInfo.ranksPurchased
+            if nodeInfo and type(nodeInfo.ranksPurchased) == "number" then
+              if IsValidID(nodeInfo.activeEntry) then
+                InspectTalentEntry(nodeInfo.activeEntry, nodeInfo.ranksPurchased)
               end
-              if definitionInfo and nodeInfo.ranksPurchased > 0
-                and IsBloodSplatterTalent(SpellName(definitionInfo.spellID)) then
-                FB.hasBloodSplatter = true
+              for _, entryID in ipairs(nodeInfo.entryIDsWithCommittedRanks or {}) do
+                InspectTalentEntry(entryID, nodeInfo.ranksPurchased)
               end
             end
           end
         end
       end
     end
+  end
+
+  local isKnownSpell = IsPlayerSpell or IsSpellKnown
+  if type(isKnownSpell) == "function" then
+    local bloodOK, bloodKnown = pcall(isKnownSpell, 1329256)
+    if bloodOK and bloodKnown == true then FB.hasBloodSplatter = true end
+    local venomOK, venomKnown = pcall(isKnownSpell, 1329328)
+    if venomOK and venomKnown == true then FB.hasVenomTalent = true end
   end
   FB.sndBonus = FB.sndTalentPoints * 0.15
 end
@@ -663,6 +730,14 @@ local function TrackFinisherCast(unit, castGUID, spellID)
   end
   if not key then return end
 
+  if def.key == "SND" or def.key == "RUP" or def.key == "GAR" or def.key == "VEN" then
+    ScanTalents()
+  end
+  if def.key == "VEN" and not FB.hasVenomTalent then
+    DebugMessage("Shank cast ignored: Venom talent is not active")
+    return
+  end
+
   if def.verify and not def.playerTimer then
     -- Do not start (or reset) anything yet: the cast may still have missed. An existing
     -- timer keeps running until the new application is confirmed.
@@ -680,8 +755,8 @@ local function TrackFinisherCast(unit, castGUID, spellID)
   if FB.debug and DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
     local expiration = now + duration
     DEFAULT_CHAT_FRAME:AddMessage(string.format(
-      "Roguetimer %s: castConfirmed=true comboPoints=%d duration=%.1f expiration=%.1f remaining=%.1f",
-      def.key, cp, duration, expiration, math.max(0, expiration - GetTime())))
+      "Roguetimer %s: castConfirmed=true comboPoints=%d talentPoints=%d duration=%.1f expiration=%.1f remaining=%.1f",
+      def.key, cp, FB.sndTalentPoints, duration, expiration, math.max(0, expiration - GetTime())))
   end
 end
 
@@ -836,6 +911,7 @@ local function BuildNativeTracker(bar)
     end,
   })
   if not step("AddAuraSlot(HARMFUL|PLAYER)", slotOK, slotResult) then return end
+
   if not status.frame and type(slotResult) == "table" then
     -- initializeFrame was not called synchronously: configure the returned frame ourselves.
     local initOK, initErr = pcall(InitNativeFrame, bar, status, slotResult, step)
@@ -966,12 +1042,12 @@ local function BuildUI()
     f.ghost = f:CreateTexture(nil, "BORDER")
     f.ghost:SetTexture(BAR_TEX)
     f.ghost:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-    f.fill = f:CreateTexture(nil, "ARTWORK")
+    f.fill = f:CreateTexture(nil, "OVERLAY", nil, -1)
     f.fill:SetTexture(BAR_TEX)
     f.fill:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
     if def.key == "RUP" then
       f.ruptureLayers = {}
-      f.ruptureCurrentFill = f:CreateTexture(nil, "ARTWORK")
+      f.ruptureCurrentFill = f:CreateTexture(nil, "OVERLAY", nil, -1)
       f.ruptureCurrentFill:SetTexture(BAR_TEX)
       f.ruptureCurrentFill:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
       f.ruptureCurrentFill:SetHeight(db.height)
@@ -1021,10 +1097,10 @@ local function CreatePanelButton(parent, text, width, height)
 end
 
 local function CreateOptions()
-  local panel = CreateFrame("Frame", "RoguetimerOptions", UIParent)
+  local panel = CreateFrame("Frame", "RoguetimerOptions", UIParent, "UIPanelDialogTemplate")
   FB.options = panel
-  panel:SetWidth(440)
-  panel:SetHeight(480)
+  panel:SetWidth(560)
+  panel:SetHeight(560)
   panel:SetFrameStrata("DIALOG")
   panel:SetClampedToScreen(true)
   panel:EnableMouse(true)
@@ -1033,25 +1109,9 @@ local function CreateOptions()
   panel:SetScript("OnDragStart", function(self) self:StartMoving() end)
   panel:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
   panel:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
-  panel.background = panel:CreateTexture(nil, "BACKGROUND")
-  panel.background:SetTexture(BAR_TEX)
-  panel.background:SetVertexColor(0.04, 0.05, 0.07, 0.98)
-  panel.background:SetAllPoints(panel)
-  if type(panel.SetBackdrop) == "function" then
-    panel:SetBackdrop({
-      bgFile = BAR_TEX,
-      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-      tile = true,
-      tileSize = 16,
-      edgeSize = 16,
-      insets = { left = 4, right = 4, top = 4, bottom = 4 },
-    })
-    panel:SetBackdropColor(0.04, 0.05, 0.07, 0.98)
-    panel:SetBackdropBorderColor(0.45, 0.48, 0.52, 1)
-  end
   local titleBar = CreateFrame("Frame", nil, panel)
-  titleBar:SetPoint("TOPLEFT", panel, "TOPLEFT", 8, -8)
-  titleBar:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -8, -8)
+  titleBar:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -16)
+  titleBar:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -16, -16)
   titleBar:SetHeight(44)
   titleBar:EnableMouse(true)
   titleBar:RegisterForDrag("LeftButton")
@@ -1063,17 +1123,22 @@ local function CreateOptions()
   local description = panel:CreateFontString(nil, "OVERLAY")
   description:SetPoint("LEFT", title, "RIGHT", 12, 0)
   SetOptionText(description, "Options", 14)
-  local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
-  close:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -5, -5)
-  close:SetScript("OnClick", function() panel:Hide() end)
+  local close = panel.CloseButton or _G.RoguetimerOptionsCloseButton
+  if close then close:SetScript("OnClick", function() panel:Hide() end) end
 
   local function AddSectionHeading(text, y)
     local heading = panel:CreateFontString(nil, "OVERLAY")
-    heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, y)
+    heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 24, y)
     SetOptionText(heading, text, 12)
   end
 
-  AddSectionHeading("TRACKED TIMERS + CUSTOMIZATION", -56)
+  AddSectionHeading("TRACKED TIMERS", -56)
+  local exposeAlertHeading = panel:CreateFontString(nil, "OVERLAY")
+  exposeAlertHeading:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -318, -56)
+  SetOptionText(exposeAlertHeading, "5CP ALERT", 10)
+  local fullWidthHeading = panel:CreateFontString(nil, "OVERLAY")
+  fullWidthHeading:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -266, -56)
+  SetOptionText(fullWidthHeading, "FULL", 10)
 
   local trackedRows = {}
   local function RefreshTrackedRowPositions()
@@ -1081,17 +1146,20 @@ local function CreateOptions()
       local controls = trackedRows[def.key]
       local y = -72 - (index - 1) * 28
       controls.row:ClearAllPoints()
-      controls.row:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, y)
+      controls.row:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
       controls.icon:ClearAllPoints()
       controls.icon:SetPoint("LEFT", controls.row, "RIGHT", 5, 0)
       controls.name:ClearAllPoints()
       controls.name:SetPoint("LEFT", controls.icon, "RIGHT", 6, 0)
+      controls.rowOption:ClearAllPoints()
+      controls.rowOption:SetPoint("TOPRIGHT", panel, "TOPRIGHT",
+        def.key == "EXP" and -318 or -266, y + 1)
       controls.swatch:ClearAllPoints()
-      controls.swatch:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -88, y + 1)
+      controls.swatch:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -87, y + 1)
       controls.reset:ClearAllPoints()
-      controls.reset:SetPoint("LEFT", controls.swatch, "RIGHT", 5, 0)
+      controls.reset:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -24, y + 1)
       controls.up:ClearAllPoints()
-      controls.up:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -164, y + 1)
+      controls.up:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -177, y + 1)
       controls.down:ClearAllPoints()
       controls.down:SetPoint("LEFT", controls.up, "RIGHT", 2, 0)
     end
@@ -1104,7 +1172,7 @@ local function CreateOptions()
     local row = CreateFrame("CheckButton", rowName, panel, "InterfaceOptionsCheckButtonTemplate")
     local y = -72 - (index - 1) * 28
     row:SetSize(24, 24)
-    row:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, y)
+    row:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
     row:SetChecked(RoguetimerDB.bars[def.key] ~= false)
     local text = row.Text or row.text or _G[rowName .. "Text"]
     if text then
@@ -1116,6 +1184,36 @@ local function CreateOptions()
       UpdateBars()
     end)
 
+    local rowOption = CreateFrame("CheckButton", nil, panel, "InterfaceOptionsCheckButtonTemplate")
+    rowOption:SetSize(24, 24)
+    rowOption:SetPoint("TOPRIGHT", panel, "TOPRIGHT", def.key == "EXP" and -318 or -266, y + 1)
+    if def.key == "EXP" then
+      rowOption:SetChecked(RoguetimerDB.exposeFiveCPAlert)
+    else
+      rowOption:SetChecked(RoguetimerDB.fullWidthTimers[def.key])
+    end
+    local rowOptionText = rowOption.Text or rowOption.text
+    if rowOptionText then rowOptionText:SetText(""); rowOptionText:Hide() end
+    rowOption:SetScript("OnClick", function()
+      if def.key == "EXP" then
+        RoguetimerDB.exposeFiveCPAlert = rowOption:GetChecked() and true or false
+      else
+        RoguetimerDB.fullWidthTimers[def.key] = rowOption:GetChecked() and true or false
+      end
+      UpdateBars()
+    end)
+    rowOption:SetScript("OnEnter", function(self)
+      if GameTooltip then
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(def.key == "EXP" and "Animate the 5-CP Expose alert"
+          or "Fill this timer to full width", 1, 0.82, 0.2)
+        GameTooltip:Show()
+      end
+    end)
+    rowOption:SetScript("OnLeave", function()
+      if GameTooltip then GameTooltip:Hide() end
+    end)
+
     local icon = panel:CreateTexture(nil, "ARTWORK")
     icon:SetSize(20, 20)
     icon:SetPoint("LEFT", row, "RIGHT", 5, 0)
@@ -1124,30 +1222,35 @@ local function CreateOptions()
 
     local name = panel:CreateFontString(nil, "OVERLAY")
     name:SetPoint("LEFT", icon, "RIGHT", 6, 0)
-    name:SetWidth(180)
+    name:SetWidth(105)
     name:SetJustifyH("LEFT")
     SetOptionText(name, label, 12)
 
     local up = CreatePanelButton(panel, "Up", 40, 22)
-    up:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -140, y + 1)
+    up:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -177, y + 1)
     local down = CreatePanelButton(panel, "Down", 40, 22)
     down:SetPoint("LEFT", up, "RIGHT", 2, 0)
 
-    local swatch = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    local swatch = CreateFrame("Button", nil, panel)
     swatch:SetSize(36, 22)
-    swatch:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -88, y + 1)
-    swatch:SetText("")
+    swatch:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -87, y + 1)
+    swatch.border = swatch:CreateTexture(nil, "BACKGROUND")
+    swatch.border:SetTexture(BAR_TEX)
+    swatch.border:SetVertexColor(0.06, 0.06, 0.06, 1)
+    swatch.border:SetAllPoints(swatch)
     swatch.texture = swatch:CreateTexture(nil, "ARTWORK")
     swatch.texture:SetTexture(BAR_TEX)
-    swatch.texture:SetPoint("TOPLEFT", swatch, "TOPLEFT", 4, -4)
-    swatch.texture:SetPoint("BOTTOMRIGHT", swatch, "BOTTOMRIGHT", -4, 4)
+    swatch.texture:SetDrawLayer("OVERLAY", 5)
+    swatch.texture:SetPoint("TOPLEFT", swatch, "TOPLEFT", 3, -3)
+    swatch.texture:SetPoint("BOTTOMRIGHT", swatch, "BOTTOMRIGHT", -3, 3)
 
     local reset = CreatePanelButton(panel, "Reset", 58, 22)
-    reset:SetPoint("LEFT", swatch, "RIGHT", 5, 0)
+    reset:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -24, y + 1)
 
     local function RefreshColor()
       local color = GetBarColor(def.key)
-      swatch.texture:SetVertexColor(color[1], color[2], color[3], 1)
+      SetSolidColor(swatch.texture, color[1], color[2], color[3], 1)
+      swatch.texture:SetAlpha(1)
       UpdateBars()
     end
     local function SetColor(r, g, b)
@@ -1204,6 +1307,7 @@ local function CreateOptions()
       row = row,
       icon = icon,
       name = name,
+      rowOption = rowOption,
       up = up,
       down = down,
       swatch = swatch,
@@ -1229,7 +1333,7 @@ local function CreateOptions()
     FB.toggleIndex = toggleIndex
     local rowName = "RoguetimerOptionToggle" .. toggleIndex
     local row = CreateFrame("CheckButton", rowName, panel, "InterfaceOptionsCheckButtonTemplate")
-    row:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, y)
+    row:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
     row:SetChecked(getValue())
     local text = row.Text or row.text or _G[rowName .. "Text"]
     if text then
@@ -1255,14 +1359,11 @@ local function CreateOptions()
     return row
   end
 
-  AddToggle("Hide bars without an active timer", -235,
-    function() return not RoguetimerDB.showInactive end,
-    function(value) RoguetimerDB.showInactive = not value end)
-  AddToggle("Show icons beside bars", -260,
+  AddToggle("Show icons beside bars", -250,
     function() return RoguetimerDB.showIcons end,
     function(value) RoguetimerDB.showIcons = value end,
     true)
-  local sndEfficiencyToggle = AddToggle("Color SnD prediction by refresh efficiency", -285,
+  local sndEfficiencyToggle = AddToggle("Color SnD prediction by refresh efficiency", -275,
     function() return RoguetimerDB.showSnDEfficiency end,
     function(value) RoguetimerDB.showSnDEfficiency = value end)
   sndEfficiencyToggle:SetScript("OnEnter", function(self)
@@ -1278,9 +1379,15 @@ local function CreateOptions()
     if GameTooltip then GameTooltip:Hide() end
   end)
 
-  local function AddSizeControl(label, y, key, minimum, maximum)
+  AddSectionHeading("TIMERS", -311)
+  AddToggle("Active timers only", -329,
+    function() return RoguetimerDB.activeTimersOnly end,
+    function(value) RoguetimerDB.activeTimersOnly = value end)
+
+  local function AddSizeControl(label, y, key, minimum, maximum, step)
+    step = step or 1
     local text = panel:CreateFontString(nil, "OVERLAY")
-    text:SetPoint("TOPLEFT", panel, "TOPLEFT", 24, y)
+    text:SetPoint("TOPLEFT", panel, "TOPLEFT", 32, y)
     SetOptionText(text, label, 12)
     local value = CreateFrame("EditBox", nil, panel, "InputBoxTemplate")
     value:SetSize(48, 22)
@@ -1292,7 +1399,7 @@ local function CreateOptions()
     value:SetText(tostring(RoguetimerDB[key]))
     local minus = CreatePanelButton(panel, "-", 24, 22)
     local plus = CreatePanelButton(panel, "+", 24, 22)
-    plus:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, y + 1)
+    plus:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -24, y + 1)
     value:SetPoint("RIGHT", plus, "LEFT", -6, 0)
     minus:SetPoint("RIGHT", value, "LEFT", -6, 0)
 
@@ -1322,7 +1429,7 @@ local function CreateOptions()
     end)
 
     local function Adjust(direction)
-      RoguetimerDB[key] = math.max(minimum, math.min(maximum, RoguetimerDB[key] + direction))
+      RoguetimerDB[key] = math.max(minimum, math.min(maximum, RoguetimerDB[key] + direction * step))
       value:SetText(tostring(RoguetimerDB[key]))
       Layout()
       UpdateBars()
@@ -1331,12 +1438,13 @@ local function CreateOptions()
     plus:SetScript("OnClick", function() Adjust(1) end)
   end
 
-  AddSizeControl("Bar width", -322, "width", 100, 420)
-  AddSizeControl("Bar height", -348, "height", 12, 36)
+  AddSizeControl("Bar width", -383, "width", 100, 420)
+  AddSizeControl("Bar height", -410, "height", 12, 36)
+  AddSizeControl("Timer background opacity (%)", -356, "backgroundOpacity", 0, 100, 5)
 
-  AddSectionHeading("BAR POSITION", -378)
+  AddSectionHeading("BAR POSITION", -448)
   local lock = CreatePanelButton(panel, "", 184, 26)
-  lock:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -396)
+  lock:SetPoint("TOPLEFT", panel, "TOPLEFT", 26, -466)
   local function RefreshLock()
     lock:SetText(RoguetimerDB.locked and "Unlock Position" or "Lock Position")
   end
@@ -1368,15 +1476,15 @@ local function CreateOptions()
   end
 
   local centerVertical = CreatePanelButton(panel, "Center Vertically", 184, 26)
-  centerVertical:SetPoint("TOPLEFT", panel, "TOPLEFT", 18, -428)
+  centerVertical:SetPoint("TOPLEFT", panel, "TOPLEFT", 26, -498)
   centerVertical:SetScript("OnClick", function() CenterAnchor("vertical") end)
 
   local centerHorizontal = CreatePanelButton(panel, "Center Horizontally", 184, 26)
-  centerHorizontal:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -428)
+  centerHorizontal:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -26, -498)
   centerHorizontal:SetScript("OnClick", function() CenterAnchor("horizontal") end)
 
   local resetPosition = CreatePanelButton(panel, "Reset Position", 184, 26)
-  resetPosition:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -18, -396)
+  resetPosition:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -26, -466)
   resetPosition:SetScript("OnClick", function()
     RoguetimerDB.x, RoguetimerDB.y = nil, nil
     FB.anchor:ClearAllPoints()
@@ -1597,9 +1705,10 @@ UpdateBars = function()
 
   for _, f in ipairs(FB.bars) do
     local def = f.def
-    local remaining, ghost = 0, 0
+    local remaining, ghost, activeDuration = 0, 0, 0
     local enabled = db.bars[def.key] ~= false
     local nativeActive = IsNativeActive(def)
+    local fullWidth = db.fullWidthTimers[def.key] == true
     ApplyBarColor(f)
 
     if def.playerTimer then
@@ -1607,17 +1716,25 @@ UpdateBars = function()
       if FB.timers[playerKey] and FB.timers[playerKey][def.key] then
         local timer = FB.timers[playerKey][def.key]
         remaining = math.max(0, timer.start + timer.dur - now)
+        activeDuration = timer.dur
       end
     elseif def.key == "RUP" and currentTargetRupture then
       remaining = math.max(0, currentTargetRupture.start + currentTargetRupture.dur - now)
+      activeDuration = currentTargetRupture.dur
     elseif def.key == "GAR" and currentTargetGarrote then
       remaining = math.max(0, currentTargetGarrote.start + currentTargetGarrote.dur - now)
+      activeDuration = currentTargetGarrote.dur
     elseif def.key == "GAR" then
       for _, garrote in ipairs(activeGarrotes) do
-        remaining = math.max(remaining, garrote.timer.start + garrote.timer.dur - now)
+        local garroteRemaining = garrote.timer.start + garrote.timer.dur - now
+        if garroteRemaining > remaining then
+          remaining = garroteRemaining
+          activeDuration = garrote.timer.dur
+        end
       end
     elseif def.key == "EXP" and exposeTimer then
       remaining = math.max(0, exposeTimer.start + exposeTimer.dur - now)
+      activeDuration = exposeTimer.dur
       if nativeActive then
         -- The engine overlay is the truth for whatever is targeted. The addon's remembered
         -- timer is only drawn when we positively know the target is a different enemy.
@@ -1629,17 +1746,23 @@ UpdateBars = function()
       local tm = FB.timers[targetKey][def.key]
       remaining = tm.start + tm.dur - now
       if remaining < 0 then remaining = 0 end
+      activeDuration = tm.dur
     end
-    if def.key ~= "GAR" and not nativeActive and targetAlive and (not def.finisher or cp > 0) then
+    if not db.activeTimersOnly and def.key ~= "GAR" and def.key ~= "VEN"
+      and not nativeActive and targetAlive and (not def.finisher or cp > 0) then
       ghost = Duration(def, cp)
     end
 
-    if enabled and (remaining > 0 or ghost > 0 or db.showInactive or not db.locked or nativeActive) then
+    local visible = remaining > 0 or nativeActive
+    if not db.activeTimersOnly then
+      visible = true
+    end
+    if enabled and visible then
       f:Show()
       if f.bg then
         -- With "hide inactive bars" the engine-drawn background (which only exists while the
         -- debuff does) replaces the addon's always-visible one.
-        if nativeActive and not db.showInactive and db.locked then f.bg:Hide() else f.bg:Show() end
+        if nativeActive and db.activeTimersOnly and db.locked then f.bg:Hide() else f.bg:Show() end
       end
       if f.inactiveOverlay then
         if remaining > 0 and targetKey ~= exposeKey then
@@ -1648,17 +1771,39 @@ UpdateBars = function()
           f.inactiveOverlay:Hide()
         end
       end
-      local gw = math.min(ghost, MAXTIME) / MAXTIME * W
-      local fw = math.min(remaining, MAXTIME) / MAXTIME * W
+      local barMaxTime = type(MAXTIME) == "number" and MAXTIME > 0 and MAXTIME or 30
       if def.key == "SND" then
-        f.ghost:ClearAllPoints()
-        f.ghost:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-        gw = math.min(ghost, MAXTIME) / MAXTIME * W
+        local sndMaxTime = Duration(def, 5)
+        if type(sndMaxTime) == "number" and sndMaxTime > 0 then
+          barMaxTime = sndMaxTime
+        end
+      end
+      local ghostScale = barMaxTime
+      local activeScale = barMaxTime
+      if fullWidth and type(ghost) == "number" and ghost > 0 then
+        ghostScale = ghost
+      end
+      if fullWidth and type(activeDuration) == "number" and activeDuration > 0 then
+        activeScale = activeDuration
+      end
+      local gw = TimerFillWidth(ghost, ghostScale, W)
+      local fw = activeDuration > 0
+        and TimerFillWidth(remaining, activeScale, W) or 0
+      f.debugTimerState = string.format("timer[rem=%s dur=%s scale=%s width=%s full=%s]",
+        tostring(remaining), tostring(activeDuration), tostring(activeScale),
+        tostring(fw), tostring(fullWidth))
+      if def.key == "SND" then
         if db.showSnDEfficiency and ghost > 0 then
           local lostDuration = math.min(remaining, ghost)
           local efficiency = 1 - lostDuration / ghost
           f.ghost:SetVertexColor(1 - efficiency, efficiency, 0, 0.35)
         end
+      elseif def.key == "EXP" then
+        local color = GetBarColor(def.key)
+        local brightness = cp >= 5 and 1 or 0.55
+        local alpha = cp >= 5 and 0.35 or 0.14
+        f.ghost:SetVertexColor(
+          color[1] * brightness, color[2] * brightness, color[3] * brightness, alpha)
       end
       if gw >= 1 then f.ghost:SetWidth(gw); f.ghost:Show() else f.ghost:Hide() end
       if def.key == "RUP" then
@@ -1677,7 +1822,7 @@ UpdateBars = function()
             layerIndex = layerIndex + 1
             local layer = f.ruptureLayers[layerIndex]
             if not layer then
-              layer = f:CreateTexture(nil, "ARTWORK")
+              layer = f:CreateTexture(nil, "OVERLAY", nil, -1)
               layer:SetTexture(BAR_TEX)
               layer:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
               layer:SetHeight(f:GetHeight())
@@ -1686,9 +1831,10 @@ UpdateBars = function()
             layer.alpha = 0.35 + ((layerIndex - 1) % 5) * 0.1
             local color = GetBarColor(def.key)
             layer:SetVertexColor(color[1], color[2], color[3], layer.alpha)
-            local layerWidth = math.min(
-              rupture.timer.start + rupture.timer.dur - now, MAXTIME) / MAXTIME * W
-            if layerWidth >= 1 then
+            local layerScale = fullWidth and rupture.timer.dur or MAXTIME
+            local layerWidth = TimerFillWidth(
+              rupture.timer.start + rupture.timer.dur - now, layerScale, W)
+            if layerWidth > 0 then
               layer:SetWidth(layerWidth)
               layer:Show()
             else
@@ -1715,7 +1861,7 @@ UpdateBars = function()
           layerIndex = layerIndex + 1
           local layer = f.garroteLayers[layerIndex]
           if not layer then
-            layer = f:CreateTexture(nil, "ARTWORK")
+            layer = f:CreateTexture(nil, "OVERLAY", nil, -1)
             layer:SetTexture(BAR_TEX)
             layer:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
             layer:SetHeight(f:GetHeight())
@@ -1724,9 +1870,10 @@ UpdateBars = function()
           layer.alpha = 0.35 + ((layerIndex - 1) % 5) * 0.1
           local color = GetBarColor(def.key)
           layer:SetVertexColor(color[1], color[2], color[3], layer.alpha)
-          local layerWidth = math.min(
-            garrote.timer.start + garrote.timer.dur - now, MAXTIME) / MAXTIME * W
-          if layerWidth >= 1 then
+          local layerScale = fullWidth and garrote.timer.dur or MAXTIME
+          local layerWidth = TimerFillWidth(
+            garrote.timer.start + garrote.timer.dur - now, layerScale, W)
+          if layerWidth > 0 then
             layer:SetWidth(layerWidth)
             layer:Show()
           else
@@ -1736,28 +1883,37 @@ UpdateBars = function()
         for i = layerIndex + 1, #f.garroteLayers do
           f.garroteLayers[i]:Hide()
         end
-        local currentWidth = primaryGarrote
-          and math.min(primaryGarrote.start + primaryGarrote.dur - now, MAXTIME) / MAXTIME * W
-          or 0
-        if primaryGarrote and currentWidth >= 1 then
+        local primaryScale = primaryGarrote and fullWidth and primaryGarrote.dur or MAXTIME
+        local currentWidth = primaryGarrote and TimerFillWidth(
+          primaryGarrote.start + primaryGarrote.dur - now, primaryScale, W) or 0
+        if primaryGarrote and currentWidth > 0 then
           f.fill:SetWidth(currentWidth)
           f.fill:Show()
         else
           f.fill:Hide()
         end
-      elseif fw >= 1 then
+      elseif fw > 0 then
         f.fill:SetWidth(fw)
         f.fill:Show()
       else
         f.fill:Hide()
       end
       local displayed = remaining > 0 and remaining or ghost
+      local exposePreview = def.key == "EXP" and remaining <= 0 and ghost > 0
+      local exposeAlert = RoguetimerDB.exposeFiveCPAlert == true
+      if exposePreview and cp >= 5 and exposeAlert then
+        f.text:SetTextColor(1, 0.12, 0.12, 1)
+        f.text:SetScale(1 + (math.sin(now * 5) + 1) * 0.04)
+      else
+        f.text:SetTextColor(1, 1, 1, 1)
+        f.text:SetScale(1)
+      end
       if displayed > 0 then
-        local suffix = ""
-        if def.key == "EXP" and remaining > 0 and exposeTimer and exposeTimer.unverified then
-          suffix = "?" -- started from the cast alone; the debuff could not be confirmed
+        if exposePreview then
+          f.text:SetText(tostring(cp) .. (cp >= 5 and exposeAlert and "!" or ""))
+        else
+          f.text:SetText(string.format("%.1f", displayed))
         end
-        f.text:SetText(string.format("%.1f%s", displayed, suffix))
       else
         f.text:SetText("")
       end
@@ -1796,6 +1952,11 @@ do
   local registered = type(ev.RegisterUnitEvent) == "function"
     and pcall(ev.RegisterUnitEvent, ev, "UNIT_AURA", "target")
   if not registered then RegisterEvent("UNIT_AURA") end
+end
+do
+  local registered = type(ev.RegisterUnitEvent) == "function"
+    and pcall(ev.RegisterUnitEvent, ev, "UNIT_FLAGS", "target")
+  if not registered then RegisterEvent("UNIT_FLAGS") end
 end
 
 local active = false
@@ -1858,6 +2019,28 @@ local function HandleEvent(self, e, a1, ...)
     RoguetimerDB.width = math.max(100, math.min(420, RoguetimerDB.width))
     RoguetimerDB.height = math.max(12, math.min(36, RoguetimerDB.height))
     RoguetimerDB.spacing = math.max(0, math.min(20, RoguetimerDB.spacing))
+    if type(RoguetimerDB.backgroundOpacity) ~= "number" then
+      RoguetimerDB.backgroundOpacity = DEFAULTS.backgroundOpacity
+    end
+    RoguetimerDB.backgroundOpacity = math.floor(math.max(0, math.min(100, RoguetimerDB.backgroundOpacity)))
+    local savedFullWidth = RoguetimerDB.fullWidthTimers
+    local fullWidthByBar = {}
+    for _, def in ipairs(DEFS) do
+      if type(savedFullWidth) == "table" and type(savedFullWidth[def.key]) == "boolean" then
+        fullWidthByBar[def.key] = savedFullWidth[def.key]
+      elseif type(savedFullWidth) == "boolean" then
+        fullWidthByBar[def.key] = savedFullWidth
+      else
+        fullWidthByBar[def.key] = DEFAULTS.fullWidthTimers[def.key]
+      end
+    end
+    RoguetimerDB.fullWidthTimers = fullWidthByBar
+    if type(RoguetimerDB.exposeFiveCPAlert) ~= "boolean" then
+      RoguetimerDB.exposeFiveCPAlert = DEFAULTS.exposeFiveCPAlert
+    end
+    if type(RoguetimerDB.activeTimersOnly) ~= "boolean" then
+      RoguetimerDB.activeTimersOnly = DEFAULTS.activeTimersOnly
+    end
     if type(RoguetimerDB.locked) ~= "boolean" then RoguetimerDB.locked = DEFAULTS.locked end
     if type(RoguetimerDB.showInactive) ~= "boolean" then RoguetimerDB.showInactive = DEFAULTS.showInactive end
     if type(RoguetimerDB.showIcons) ~= "boolean" then RoguetimerDB.showIcons = DEFAULTS.showIcons end
@@ -1883,6 +2066,12 @@ local function HandleEvent(self, e, a1, ...)
       end
       RoguetimerDB.settingsVersion = 5
     end
+    if RoguetimerDB.settingsVersion < 6 then
+      if type(RoguetimerDB.bars) == "table" and RoguetimerDB.bars.VEN == false then
+        RoguetimerDB.bars.VEN = true
+      end
+      RoguetimerDB.settingsVersion = 6
+    end
     RoguetimerDB.showBackground = nil
     RoguetimerDB.backgroundAlpha = nil
     if type(RoguetimerDB.bars) ~= "table" then RoguetimerDB.bars = {} end
@@ -1907,6 +2096,13 @@ local function HandleEvent(self, e, a1, ...)
   elseif e == "ZONE_CHANGED_NEW_AREA" then
     RefreshInstanceState()
   elseif e == "PLAYER_TARGET_CHANGED" then
+    local previousTargetKey = FB.lastTargetKey
+    if type(previousTargetKey) == "string"
+      and string.sub(previousTargetKey, 1, 7) == "target:" then
+      local previousTimers = FB.timers[previousTargetKey]
+      if previousTimers then previousTimers.EXP = nil end
+      if FB.lastExposeKey == previousTargetKey then FB.lastExposeKey = nil end
+    end
     FB.targetGeneration = FB.targetGeneration + 1
     FB.pendingCP = 0
     FB.pendingTarget = nil
@@ -1919,6 +2115,8 @@ local function HandleEvent(self, e, a1, ...)
     UpdateBars()
   elseif e == "PLAYER_TALENT_UPDATE" or e == "TRAIT_CONFIG_UPDATED" then
     ScanTalents()
+  elseif e == "UNIT_FLAGS" then
+    if not IsSecretValue(a1) and a1 == "target" then UpdateBars() end
   elseif e == "UNIT_AURA" then
     if not IsSecretValue(a1) and a1 == "target" then ResolvePending() end
   elseif e == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -1952,14 +2150,16 @@ SlashCmdList["ROGUETIMER"] = function(msg)
   local db = RoguetimerDB
   msg = string.lower(msg or "")
   local _, _, cmd, val = string.find(msg, "^(%S*)%s*(%S*)$")
-  if cmd == "unlock" then db.locked = false; Layout(); UpdateBars()
+  if cmd == "" or cmd == "options" then
+    FB.openOptions()
+  elseif cmd == "unlock" then db.locked = false; Layout(); UpdateBars()
   elseif cmd == "lock" then db.locked = true; Layout(); UpdateBars()
   elseif cmd == "debug" then
     FB.debug = not FB.debug
     DEFAULT_CHAT_FRAME:AddMessage("Roguetimer diagnostics " .. (FB.debug and "enabled" or "disabled"))
-    DebugInitialization()
     DebugState()
   elseif cmd == "status" then
+    UpdateBars()
     DebugState()
   elseif cmd == "native" then
     local out = function(text) DEFAULT_CHAT_FRAME:AddMessage("Roguetimer: " .. text) end
@@ -1996,8 +2196,6 @@ SlashCmdList["ROGUETIMER"] = function(msg)
     out("debuffs confirmed readable at least once: " .. (#seen > 0 and table.concat(seen, ",") or "none"))
   elseif cmd == "width" and tonumber(val) then db.width = tonumber(val); Layout()
   elseif cmd == "height" and tonumber(val) then db.height = tonumber(val); Layout()
-  elseif cmd == "options" then
-    FB.openOptions()
   elseif cmd == "reset" or cmd == "center" then
     db.x, db.y = nil, nil
     FB.anchor:ClearAllPoints()
